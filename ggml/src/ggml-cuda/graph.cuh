@@ -60,6 +60,7 @@ struct ggml_cuda_graph {
         int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
         size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
         void *   extra_data;
+        ggml_type node_src_type[GGML_MAX_SRC];
     };
     std::vector<node_properties> node_props;
 

@@ -1948,7 +1948,7 @@ static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_u
 }
 
 static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_use_q8_0(const int DKQ, const int DV) {
-    return DKQ == DV && (DKQ == 64 || DKQ == 128 || DKQ == 256);
+    return DKQ == DV && (DKQ == 64 || DKQ == 128 || DKQ == 256 || DKQ == 512);
 }
 
 // true if the kernel reads q8_0 K/V directly, without a F16 copy of the whole KV cache (dense attention only)

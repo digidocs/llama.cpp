@@ -12163,6 +12163,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // prompt-size batches with quantized KV and GQA (single-stage q8_0 pipeline for D=512)
+    for (int hs : { 256, 512, }) {
+        for (int nr2 : { 2, 8, }) {
+            for (int kv : { 512, 4352, }) {
+                for (int nb : { 32, 77, 512, }) {
+                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 4, {nr2, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+                }
+            }
+        }
+    }
+
     // KV-head counts that do not divide the device count
     for (int hs : { 128, 256, 512, }) {
         for (int nh : { 1, 2, 6, }) {

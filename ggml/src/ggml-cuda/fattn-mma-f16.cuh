@@ -484,9 +484,22 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_tile(
     }
 }
 
+// 4 q8_0 values (bytes of q) times the q8_0 scale d, as 2 half2.
+// The int8 -> half conversion is exact (0x6400 | (q ^ 0x80) == 1024 + q + 128) and so is the product d*q in FP32,
+// so a single rounding of the half product gives the same result as rounding d*float(q) to half.
+static __device__ __forceinline__ void flash_attn_ext_q8_0_dequant4(const uint32_t q, const half2 d2, half2 * dst) {
+    const uint32_t x  = q ^ 0x80808080u;
+    const uint32_t lo = __byte_perm(x, 0x64646464u, 0x4140);
+    const uint32_t hi = __byte_perm(x, 0x64646464u, 0x4342);
+    const half2 bias = make_half2(1152.0f, 1152.0f);
+    dst[0] = __hmul2(__hsub2(*(const half2 *) &lo, bias), d2);
+    dst[1] = __hmul2(__hsub2(*(const half2 *) &hi, bias), d2);
+}
+
 // Same tile layout as flash_attn_ext_f16_load_tile, but KV is q8_0 and is converted to F16 on load (synchronous).
 // KV points to the start of row 0, stride_KV is in bytes, k0_h2 is the start offset in the row in half2 units.
-template<int stride_tile, int nwarps, int nbatch_fa, bool oob_check, bool use_sparse>
+// With src_shared, KV is in shared memory and padded so that reading up to 4 bytes past the end of the data is allowed.
+template<int stride_tile, int nwarps, int nbatch_fa, bool oob_check, bool use_sparse, bool src_shared = false>
 static __device__ __forceinline__ void flash_attn_ext_q8_0_load_tile(
         const char * const __restrict__ KV, half2 * const __restrict__ tile_KV, const int D2, const int stride_KV,
         const int k0_h2, const int k_VKQ_0, const int i_sup, const int32_t * const __restrict__ indices) {
@@ -531,13 +544,24 @@ static __device__ __forceinline__ void flash_attn_ext_q8_0_load_tile(
                 if (valid) {
                     const int     e   = 2*(k0_h2 + k*h2_per_chunk); // value index in the row, multiple of 8
                     const char  * blk = KV + i_KV*stride_KV + (e/QK8_0)*int(sizeof(block_q8_0));
-                    const float   d   = __half2float(*(const half *) blk);
-                    const uint16_t * qs16 = (const uint16_t *) (blk + sizeof(half) + e % QK8_0);
-#pragma unroll
-                    for (int l = 0; l < h2_per_chunk; ++l) {
-                        const uint16_t q = qs16[l];
-                        vals[l] = __floats2half2_rn(d*float(int8_t(q & 0xFF)), d*float(int8_t(q >> 8)));
+                    const half    d   = *(const half *) blk;
+                    const half2   d2  = make_half2(d, d);
+                    const char  * qs  = blk + sizeof(half) + e % QK8_0; // 2 byte aligned
+                    uint32_t q0, q1;
+                    if constexpr (src_shared) {
+                        // 3 aligned 32 bit loads + funnel shift instead of 4 16 bit loads:
+                        const uint32_t * w = (const uint32_t *) ((uintptr_t) qs & ~uintptr_t(3));
+                        const int shift = 8*int((uintptr_t) qs & 3);
+                        const uint32_t w0 = w[0], w1 = w[1], w2 = shift ? w[2] : 0u;
+                        q0 = __funnelshift_r(w0, w1, shift);
+                        q1 = __funnelshift_r(w1, w2, shift);
+                    } else {
+                        const uint16_t * qs16 = (const uint16_t *) qs;
+                        q0 = uint32_t(qs16[0]) | (uint32_t(qs16[1]) << 16);
+                        q1 = uint32_t(qs16[2]) | (uint32_t(qs16[3]) << 16);
                     }
+                    flash_attn_ext_q8_0_dequant4(q0, d2, vals + 0);
+                    flash_attn_ext_q8_0_dequant4(q1, d2, vals + 2);
                 }
                 ggml_cuda_memcpy_1<16>(swizzle<stride_tile>(tile_KV, i*stride_tile + k*h2_per_chunk, i), vals);
             }
@@ -588,8 +612,104 @@ template<int D, int stride_tile, int nwarps, int nbatch_fa>
 static __device__ __forceinline__ void flash_attn_ext_q8_0_convert_tile(const char * const __restrict__ stage, half2 * const __restrict__ tile_KV) {
     constexpr bool oob_check  = false;
     constexpr bool use_sparse = false;
-    flash_attn_ext_q8_0_load_tile<stride_tile, nwarps, nbatch_fa, oob_check, use_sparse>
+    flash_attn_ext_q8_0_load_tile<stride_tile, nwarps, nbatch_fa, oob_check, use_sparse, true>
         (stage, tile_KV, D/2, ggml_cuda_fattn_mma_q8_0_row_bytes(D), 0, 0, nbatch_fa, nullptr);
+}
+
+// q8_0 KV with single-stage loading: K/V are consumed in chunks of 2*nbatch_K2 / 2*nbatch_V2 values.
+// Instead of converting each chunk with synchronous global loads, raw q8_0 data is staged with cp.async into a ring of
+// 2 staging buffers, 2 chunks ahead of the chunk that is converted to F16 and used for the MMAs.
+// Chunk j of a KV tile: j < nK are the K chunks (in reverse order, see flash_attn_ext_f16_iter), then the V chunks.
+// Each chunk commits exactly one cp.async group, the mask of each KV tile is one more group.
+// Not used for 8 columns since the extra SRAM would lower the occupancy of the small-batch kernel.
+template<int DKQ, int DV, int ncols, int nstages, bool KV_q8_0, bool use_sparse, bool V_is_K_view>
+static constexpr __host__ __device__ bool ggml_cuda_fattn_mma_q8_0_pipe() {
+    return KV_q8_0 && nstages == 1 && !use_sparse && !V_is_K_view && DKQ == DV && ncols > 8;
+}
+
+static constexpr __host__ __device__ int ggml_cuda_fattn_mma_q8_0_chunk_stage_bytes(const int nvals_max, const int nbatch_fa) {
+    return GGML_PAD(nbatch_fa*(nvals_max/QK8_0)*int(sizeof(block_q8_0)), 16);
+}
+
+// Number of staging buffers (== how many chunks ahead data is staged): 2 if the total SRAM still fits into 99 KiB
+//     (the smallest opt-in limit of the GPUs with cp.async), otherwise 1. Must match the SRAM layout of the kernel.
+static constexpr __host__ __device__ int ggml_cuda_fattn_mma_q8_0_pipe_nbuf(
+        const int DKQ, const int ncols1, const int ncols2, const bool Q_in_reg, const int nbatch_fa,
+        const int stride_tile_KV_max, const int nbatch_K2, const int nbatch_V2) {
+    const int bytes_Q     = Q_in_reg ? 0 : ncols1*ncols2*(DKQ/2 + 4)*int(sizeof(half2));
+    const int bytes_KV    = nbatch_fa*stride_tile_KV_max*int(sizeof(half2));
+    const int bytes_mask  = ncols1*(nbatch_fa/2 + 4)*int(sizeof(half2));
+    const int bytes_stage = ggml_cuda_fattn_mma_q8_0_chunk_stage_bytes(2*(nbatch_K2 > nbatch_V2 ? nbatch_K2 : nbatch_V2), nbatch_fa);
+    return DKQ/2 > nbatch_K2 && bytes_Q + bytes_KV + 2*bytes_stage + bytes_mask <= 99*1024 ? 2 : 1;
+}
+
+// Stage nvals values starting at value offset v0 of nbatch_fa rows (raw q8_0, rows packed back to back).
+template<int nvals, int nwarps, int nbatch_fa>
+static __device__ __forceinline__ void flash_attn_ext_q8_0_stage_chunk(
+        const char * const __restrict__ KV, char * const __restrict__ stage, const int stride_KV, const int k_VKQ_0, const int v0) {
+    static_assert(nvals % QK8_0 == 0, "bad chunk size");
+    constexpr int warp_size      = ggml_cuda_get_physical_warp_size();
+    constexpr int row_bytes      = nvals/QK8_0 * int(sizeof(block_q8_0));
+    constexpr int chunk          = row_bytes % 16 == 0 ? 16 : (row_bytes % 8 == 0 ? 8 : 4);
+    constexpr int chunks_per_row = row_bytes / chunk;
+    constexpr int nchunks        = nbatch_fa * chunks_per_row;
+
+    const unsigned int stage_32 = ggml_cuda_cvta_generic_to_shared(stage);
+    const int tid = threadIdx.y*warp_size + threadIdx.x;
+    const char * src = KV + (v0/QK8_0)*int(sizeof(block_q8_0));
+
+#pragma unroll
+    for (int c0 = 0; c0 < nchunks; c0 += nwarps*warp_size) {
+        const int c = c0 + tid;
+        if (c0 + nwarps*warp_size > nchunks && c >= nchunks) {
+            break;
+        }
+        const int i = c / chunks_per_row;
+        const int k = c % chunks_per_row;
+        cp_async_ca<chunk>(stage_32 + c*chunk, src + int64_t(k_VKQ_0 + i)*stride_KV + k*chunk);
+    }
+}
+
+template<int DKQ, int DV, int nbatch_K2, int nbatch_V2, int nwarps, int nbatch_fa, int nbuf>
+static __device__ __forceinline__ void flash_attn_ext_q8_0_pipe_issue(
+        const char * const __restrict__ K, const char * const __restrict__ V, const int stride_K, const int stride_V,
+        char * const __restrict__ stage, const int k_VKQ_0, const int j) {
+    constexpr int nK          = DKQ/(2*nbatch_K2);
+    constexpr int k0_first    = (DKQ/2-1) - (DKQ/2-1) % nbatch_K2;
+    constexpr int stage_bytes = ggml_cuda_fattn_mma_q8_0_chunk_stage_bytes(2*(nbatch_K2 > nbatch_V2 ? nbatch_K2 : nbatch_V2), nbatch_fa);
+    char * buf = stage + (j % nbuf)*stage_bytes;
+    if (j < nK) {
+        flash_attn_ext_q8_0_stage_chunk<2*nbatch_K2, nwarps, nbatch_fa>(K, buf, stride_K, k_VKQ_0, 2*(k0_first - j*nbatch_K2));
+    } else {
+        flash_attn_ext_q8_0_stage_chunk<2*nbatch_V2, nwarps, nbatch_fa>(V, buf, stride_V, k_VKQ_0, (j - nK)*2*nbatch_V2);
+    }
+}
+
+// One step of the q8_0 pipeline: wait for chunk j, convert it to F16 into tile_KV, then stage chunk j+nbuf.
+template<int DKQ, int DV, int nbatch_K2, int nbatch_V2, int stride_tile, int nbatch_h2, int nwarps, int nbatch_fa, int nbuf, bool last_iter>
+static __device__ __forceinline__ void flash_attn_ext_q8_0_pipe_step(
+        const char * const __restrict__ K, const char * const __restrict__ V, const int stride_K, const int stride_V,
+        char * const __restrict__ stage, half2 * const __restrict__ tile_KV, const int k_VKQ_0, const int j) {
+    constexpr int nchunks     = DKQ/(2*nbatch_K2) + DV/(2*nbatch_V2);
+    constexpr int stage_bytes = ggml_cuda_fattn_mma_q8_0_chunk_stage_bytes(2*(nbatch_K2 > nbatch_V2 ? nbatch_K2 : nbatch_V2), nbatch_fa);
+    static_assert(nchunks % nbuf == 0, "q8_0 pipeline needs a multiple of nbuf chunks per KV tile");
+    static_assert(nbuf == 1 || DKQ/(2*nbatch_K2) >= 2, "the mask must be complete after the first K chunk");
+    // Pending groups: chunks j...j+nbuf-1, for j == 0 followed by the mask of this KV tile.
+    if (j == 0) {
+        cp_async_wait_group<nbuf>();
+    } else {
+        cp_async_wait_group<nbuf - 1>();
+    }
+    __syncthreads();
+    flash_attn_ext_q8_0_load_tile<stride_tile, nwarps, nbatch_fa, false, false, true>
+        (stage + (j % nbuf)*stage_bytes, tile_KV, nbatch_h2, 2*nbatch_h2/QK8_0*int(sizeof(block_q8_0)), 0, 0, nbatch_fa, nullptr);
+    __syncthreads();
+    if (j + nbuf < nchunks) {
+        flash_attn_ext_q8_0_pipe_issue<DKQ, DV, nbatch_K2, nbatch_V2, nwarps, nbatch_fa, nbuf>(K, V, stride_K, stride_V, stage, k_VKQ_0, j + nbuf);
+    } else if (!last_iter) {
+        flash_attn_ext_q8_0_pipe_issue<DKQ, DV, nbatch_K2, nbatch_V2, nwarps, nbatch_fa, nbuf>(K, V, stride_K, stride_V, stage, k_VKQ_0 + nbatch_fa, j + nbuf - nchunks);
+    }
+    cp_async_commit_group();
 }
 
 // Dispatch to the F16 or q8_0 tile loader. k0_h2 is the start offset in the row in half2 units.
@@ -739,6 +859,14 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     constexpr int stride_tile_K = swz ? nbatch_K2 : nbatch_K2 + 4;
     constexpr int stride_tile_V = V_is_K_view ? stride_tile_K : (swz ? nbatch_V2 : nbatch_V2 + 4);
 
+    constexpr bool q8_0_pipe = ggml_cuda_fattn_mma_q8_0_pipe<DKQ, DV, ncols, nstages, KV_q8_0, use_sparse, V_is_K_view>();
+    static_assert(!q8_0_pipe || ((DKQ/2) % nbatch_K2 == 0 && (DV/2) % nbatch_V2 == 0), "bad q8_0 pipeline chunks");
+    // Staging buffers for the q8_0 pipeline directly follow the shared K/V tile:
+    constexpr int stride_tile_KV_max = stride_tile_K > stride_tile_V ? stride_tile_K : stride_tile_V;
+    constexpr int q8_0_nbuf = ggml_cuda_fattn_mma_q8_0_pipe_nbuf(DKQ, ncols1, ncols2, Q_in_reg, nbatch_fa, stride_tile_KV_max, nbatch_K2, nbatch_V2);
+    char * const stage = (char *) (tile_K + nbatch_fa*stride_tile_KV_max);
+    GGML_UNUSED(stage);
+
     const int k_VKQ_0 = kb0 * nbatch_fa;
 #if defined(TURING_MMA_AVAILABLE)
     T_C_KQ KQ_C[nbatch_fa/(np*(cols_per_warp == 8 ? T_C_KQ::I : T_C_KQ::J))];
@@ -774,6 +902,9 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             flash_attn_ext_f16_load_mask<ncols1, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse>
                 (mask_h, tile_mask, stride_mask, k_VKQ_0, k_VKQ_sup, jt*ncols1, ne01, indices);
         }
+        if constexpr (q8_0_pipe) {
+            cp_async_commit_group(); // the mask is its own cp.async group, see flash_attn_ext_q8_0_pipe_step
+        }
     }
 
     // For MLA K and V have the same data.
@@ -782,7 +913,12 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     for (int k0_start = (DKQ/2-1) - (DKQ/2-1) % nbatch_K2; k0_start >= 0; k0_start -= nbatch_K2) {
         const int k0_stop = k0_start + nbatch_K2 < DKQ/2 ? k0_start + nbatch_K2 : DKQ/2;
 
-        if constexpr (nstages <= 1) {
+        if constexpr (q8_0_pipe) {
+            static_assert(!oob_check, "OOB check not implemented for the q8_0 pipeline");
+            const int j = ((DKQ/2-1) - (DKQ/2-1) % nbatch_K2 - k0_start) / nbatch_K2;
+            flash_attn_ext_q8_0_pipe_step<DKQ, DV, nbatch_K2, nbatch_V2, stride_tile_K, nbatch_K2, nwarps, nbatch_fa, q8_0_nbuf, last_iter>
+                ((const char *) K_h2, (const char *) V_h2, stride_K, stride_V, stage, tile_K, k_VKQ_0, j);
+        } else if constexpr (nstages <= 1) {
             const int k0_diff = k0_stop - k0_start;
             constexpr bool use_cp_async = nstages == 1;
             flash_attn_ext_load_KV_tile<stride_tile_K, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, KV_q8_0>
@@ -1147,7 +1283,11 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         static_assert(DV % (2*nbatch_V2) == 0, "bad loop size");
         const int i0_stop = i0_start + 2*nbatch_V2;
 
-        if constexpr (nstages <= 1) {
+        if constexpr (q8_0_pipe) {
+            const int j = DKQ/(2*nbatch_K2) + i0_start/(2*nbatch_V2);
+            flash_attn_ext_q8_0_pipe_step<DKQ, DV, nbatch_K2, nbatch_V2, stride_tile_V, nbatch_V2, nwarps, nbatch_fa, q8_0_nbuf, last_iter>
+                ((const char *) K_h2, (const char *) V_h2, stride_K, stride_V, stage, tile_V, k_VKQ_0, j);
+        } else if constexpr (nstages <= 1) {
             const int i0_diff = i0_stop - i0_start;
             if (!V_is_K_view || i0_stop > 2*nbatch_K2) {
                 constexpr bool use_cp_async = nstages == 1;
@@ -1396,10 +1536,15 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     half2 * tile_K    = Q_in_reg              ? tile_Q                             : tile_Q + ncols     * stride_tile_Q;
     // q8_0 with multiple stages: one F16 tile shared by K and V, followed by the K and V staging buffers
     constexpr bool q8_0_staged = KV_q8_0 && nstages > 1;
+    // q8_0 with a single stage: one F16 tile shared by K and V, followed by q8_0_nbuf staging buffers for the next chunks
+    constexpr bool q8_0_pipe   = ggml_cuda_fattn_mma_q8_0_pipe<DKQ, DV, ncols, nstages, KV_q8_0, use_sparse, V_is_K_view>();
+    constexpr int  q8_0_nbuf       = ggml_cuda_fattn_mma_q8_0_pipe_nbuf(DKQ, ncols1, ncols2, Q_in_reg, nbatch_fa, stride_tile_KV_max, nbatch_K2, nbatch_V2);
+    constexpr int  q8_0_pipe_bytes = q8_0_pipe ? q8_0_nbuf *
+        ggml_cuda_fattn_mma_q8_0_chunk_stage_bytes(2*(nbatch_K2 > nbatch_V2 ? nbatch_K2 : nbatch_V2), nbatch_fa) : 0;
     half2 * tile_V    = nstages > 1 && !q8_0_staged ? tile_K + nbatch_fa * stride_tile_K : tile_K;
     half  * tile_mask = q8_0_staged ?
         (half *) ((char *) (tile_K + nbatch_fa * stride_tile_KV_max) + 2*ggml_cuda_fattn_mma_q8_0_stage_bytes(DKQ, nbatch_fa)) :
-        (half *) (nstages > 1 ? tile_V + nbatch_fa * stride_tile_V : tile_V + nbatch_fa * stride_tile_KV_max);
+        (half *) (nstages > 1 ? tile_V + nbatch_fa * stride_tile_V : (half2 *) ((char *) (tile_V + nbatch_fa * stride_tile_KV_max) + q8_0_pipe_bytes));
 
     T_B_KQ    Q_B[(Q_in_reg ? DKQ/(2*T_B_KQ::J) : 1)];
 #if defined(TURING_MMA_AVAILABLE)
@@ -1497,6 +1642,17 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         } else {
             flash_attn_ext_load_KV_tile<stride_tile_K, nwarps, nbatch_fa, use_cp_async, oob_check, use_sparse, KV_q8_0>
                 (K_h2, tile_K, nbatch_K2, stride_K, 0, kb0*nbatch_fa, k_VKQ_sup, nullptr);
+        }
+    }
+
+    // Stage the first K chunk for the q8_0 pipeline, the following chunks are staged by flash_attn_ext_f16_iter:
+    if constexpr (q8_0_pipe) {
+        char * stage = (char *) (tile_K + nbatch_fa*stride_tile_KV_max);
+#pragma unroll
+        for (int j = 0; j < q8_0_nbuf; ++j) {
+            flash_attn_ext_q8_0_pipe_issue<DKQ, DV, nbatch_K2, nbatch_V2, nwarps, nbatch_fa, q8_0_nbuf>
+                ((const char *) K_h2, (const char *) V_h2, stride_K, stride_V, stage, kb0*nbatch_fa, j);
+            cp_async_commit_group();
         }
     }
 
@@ -2229,7 +2385,12 @@ void ggml_cuda_flash_attn_ext_mma_f16_case(ggml_backend_cuda_context & ctx, ggml
     // q8_0 with multiple stages: one F16 tile for K and V + 2 staging buffers for raw q8_0 data
     const size_t nbytes_shared_KV_q8_0 = nbytes_shared_KV_1stage + 2*ggml_cuda_fattn_mma_q8_0_stage_bytes(DKQ, nbatch_fa);
 
-    const size_t nbytes_shared_KV = nstages <= 1 ? nbytes_shared_KV_1stage : (KV_q8_0 ? nbytes_shared_KV_q8_0 : nbytes_shared_KV_2stage);
+    // q8_0 with a single stage (see ggml_cuda_fattn_mma_q8_0_pipe): one F16 tile + 1-2 staging buffers for the next chunks
+    const int q8_0_nbuf = ggml_cuda_fattn_mma_q8_0_pipe_nbuf(DKQ, ncols1, ncols2, Q_in_reg, nbatch_fa, std::max(stride_tile_K, stride_tile_V), nbatch_K2, nbatch_V2);
+    const size_t nbytes_shared_KV_q8_0_pipe = nbytes_shared_KV_1stage +
+        (KV_q8_0 && nstages == 1 && DKQ == DV && ncols > 8 ? q8_0_nbuf*ggml_cuda_fattn_mma_q8_0_chunk_stage_bytes(2*std::max(nbatch_K2, nbatch_V2), nbatch_fa) : 0);
+
+    const size_t nbytes_shared_KV = nstages <= 1 ? nbytes_shared_KV_q8_0_pipe : (KV_q8_0 ? nbytes_shared_KV_q8_0 : nbytes_shared_KV_2stage);
 
     const size_t nbytes_shared_total = std::max(nbytes_shared_combine, Q_in_reg ?
         std::max(nbytes_shared_Q,  nbytes_shared_KV + nbytes_shared_mask) :

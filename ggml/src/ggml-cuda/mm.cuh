@@ -29,6 +29,9 @@ struct ggml_cuda_mm_fusion_args_device {
     void * shared_dst = nullptr; // of the type of dst
     uint32_t shared_stride_col_dst = 0;
     ggml_type x_bias_type = GGML_TYPE_F32;
+    // weights in an FP8 buffer (see fp8-store.cuh): number of elements, the scales follow the values
+    int64_t fp8_n_x = 0;
+    int64_t fp8_n_gate = 0;
 };
 
 void ggml_cuda_op_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

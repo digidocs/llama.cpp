@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fp8-store.cuh"
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-fastdiv.cuh"
@@ -45,15 +46,19 @@ struct mmf_ids_data {
     int n_experts = 0;
     int max_tiles = 0;
     int sis1 = 0;
+    // MUL_MAT with a BF16 weight in an FP8 buffer (see fp8-store.cuh): its scales, which follow its values
+    const uint8_t * fp8_scales = nullptr;
 };
 
-template <typename T, int rows_per_block, int cols_per_block, int nwarps>
+// x_fp8: x holds the e4m3 bytes of a BF16 weight in an FP8 buffer and x_scales its scales
+template <typename T, int rows_per_block, int cols_per_block, int nwarps, bool x_fp8 = false>
 __launch_bounds__(ggml_cuda_get_physical_warp_size()*nwarps, 1)
 static __global__ void mul_mat_f(
         const T * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
         const int ncols, const int stride_row, const int stride_col_y, const int stride_col_dst,
         const int channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
-        const int sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
+        const int sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
+        const uint8_t * __restrict__ x_scales) {
 // TODO: handle this in a consistent and simpler way after AMD MFMA support has been added
 #if defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
 #if defined(AMD_WMMA_AVAILABLE)
@@ -98,7 +103,9 @@ static __global__ void mul_mat_f(
     const int sample_x    = sample_dst / sample_ratio;
     const int sample_y    = sample_dst;
 
-    x   += int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x  + int64_t(row0)*stride_row;
+    [[maybe_unused]] const uint16_t * x_q = (const uint16_t *) x;
+    const int64_t x_offset = int64_t(sample_x)*stride_sample_x + int64_t(channel_x)*stride_channel_x + int64_t(row0)*stride_row;
+    x   += x_offset;
     y   += int64_t(sample_y)  *stride_sample_y   + int64_t(channel_y)  *stride_channel_y;
     dst += int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
 
@@ -117,7 +124,17 @@ static __global__ void mul_mat_f(
             ggml_cuda_syncwarp();
 #pragma unroll
             for (int i = 0; i < tile_A::I; ++i) {
-                tile_xy[i*tile_k_padded + threadIdx.x] = x[(itA*tile_A::I + i)*stride_row  + col];
+                if constexpr (x_fp8 && std::is_same_v<T, nv_bfloat162>) {
+                    // decode to the BF16 pair the weight holds, so the MMA inputs are the same
+                    const int64_t ip = x_offset + (itA*tile_A::I + i)*stride_row + col;
+                    const float2  fv = ggml_cuda_fp8x2_e4m3_scaled(x_q[ip], x_scales[ip/(GGML_CUDA_FP8_BLOCK/2)]);
+                    nv_bfloat162 v;
+                    v.x = __ushort_as_bfloat16((unsigned short) (__float_as_uint(fv.x) >> 16));
+                    v.y = __ushort_as_bfloat16((unsigned short) (__float_as_uint(fv.y) >> 16));
+                    tile_xy[i*tile_k_padded + threadIdx.x] = v;
+                } else {
+                    tile_xy[i*tile_k_padded + threadIdx.x] = x[(itA*tile_A::I + i)*stride_row  + col];
+                }
             }
             ggml_cuda_syncwarp();
 #pragma unroll
@@ -532,11 +549,20 @@ static inline void mul_mat_f_switch_ids(
             channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
             sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst,
             sis1_fd, nch_fd);
+    } else if (ids_data && ids_data->fp8_scales) {
+        if constexpr (std::is_same_v<T, nv_bfloat162>) {
+            mul_mat_f<T, rows_per_block, cols_per_block, nwarps, true><<<block_nums, block_dims, nbytes_shared_total, stream>>>
+                (x, y, dst, ncols_x, stride_row, stride_col_y, stride_col_dst,
+                 channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_data->fp8_scales);
+        } else {
+            GGML_ABORT("FP8 buffers only hold BF16 weights");
+        }
     } else {
         mul_mat_f<T, rows_per_block, cols_per_block, nwarps><<<block_nums, block_dims, nbytes_shared_total, stream>>>
             (x, y, dst, ncols_x, stride_row, stride_col_y, stride_col_dst,
              channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
-             sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
+             sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, nullptr);
     }
 }
 

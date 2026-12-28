@@ -1,3 +1,4 @@
+#include "fp8-store.cuh"
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "fusion.cuh"
@@ -2174,8 +2175,15 @@ static int ggml_cuda_try_fuse_mul_mat_vec_q_group(ggml_backend_cuda_context * cu
 
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
-        return n;
+    // these fusions read the weights of several matmuls directly, they do not know the FP8 buffer
+    bool fp8_weights = false;
+    for (int j = i; j < std::min(i + 32, cgraph->n_nodes) && !fp8_weights; ++j) {
+        fp8_weights = cgraph->nodes[j]->op == GGML_OP_MUL_MAT && ggml_cuda_tensor_is_fp8(cgraph->nodes[j]->src[0]);
+    }
+    if (!fp8_weights) {
+        if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+            return n;
+        }
     }
 
     ggml_tensor * node = cgraph->nodes[i];
@@ -2510,7 +2518,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_op     = ggml_get_glu_op(glu);
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
 
-                ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                // FP8 weights run natively when up and gate are both FP8, otherwise as BF16 copies
+                ggml_cuda_pool_alloc<nv_bfloat16> fp8_buf, fp8_buf_gate;
+                ggml_tensor fp8_tmp, fp8_tmp_gate;
+                const ggml_tensor * src0_mm = src0;
+                if (ids || src1->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32 ||
+                        ggml_cuda_tensor_is_fp8(src0) != ggml_cuda_tensor_is_fp8(fusion_data.gate)) {
+                    src0_mm = ggml_cuda_fp8_as_bf16(*cuda_ctx, src0, fp8_buf, fp8_tmp);
+                    fusion_data.gate = ggml_cuda_fp8_as_bf16(*cuda_ctx, fusion_data.gate, fp8_buf_gate, fp8_tmp_gate);
+                }
+                ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0_mm, src1, ids, glu, &fusion_data);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 5;
                 break;
@@ -2555,7 +2572,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_op     = ggml_get_glu_op(glu);
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
 
-                ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                // FP8 weights run natively when up and gate are both FP8, otherwise as BF16 copies
+                ggml_cuda_pool_alloc<nv_bfloat16> fp8_buf, fp8_buf_gate;
+                ggml_tensor fp8_tmp, fp8_tmp_gate;
+                const ggml_tensor * src0_mm = src0;
+                if (ids || src1->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32 ||
+                        ggml_cuda_tensor_is_fp8(src0) != ggml_cuda_tensor_is_fp8(fusion_data.gate)) {
+                    src0_mm = ggml_cuda_fp8_as_bf16(*cuda_ctx, src0, fp8_buf, fp8_tmp);
+                    fusion_data.gate = ggml_cuda_fp8_as_bf16(*cuda_ctx, fusion_data.gate, fp8_buf_gate, fp8_tmp_gate);
+                }
+                ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0_mm, src1, ids, glu, &fusion_data);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
@@ -2653,7 +2679,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
         // MMVF reads all of src1 while it writes the result
         if (ggml_cuda_should_fuse_mul_mat_vec_f(mm_node) && !ggml_cuda_tensors_overlap(bias_node, src1)) {
-            ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, bias_node, &fusion_data);
+            ggml_cuda_pool_alloc<nv_bfloat16> fp8_buf;
+            ggml_tensor fp8_tmp;
+            const ggml_tensor * src0_mm = ids || src1->type != GGML_TYPE_F32 || bias_node->type != GGML_TYPE_F32 ?
+                ggml_cuda_fp8_as_bf16(*cuda_ctx, src0, fp8_buf, fp8_tmp) : src0;
+            ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0_mm, src1, ids, bias_node, &fusion_data);
             fused_mul_mat_vec = true;
             fused_node_count  = 2;
             break;

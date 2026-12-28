@@ -3,6 +3,7 @@
 #include "mm.cuh"
 #include "convert.cuh"
 #include "fp8.cuh"
+#include "fp8-store.cuh"
 #include "fusion.cuh"
 #include "fwht.cuh"
 #include "getrows.cuh"
@@ -488,9 +489,45 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 }
 
+// for paths without native FP8 support: a BF16 copy of a weight stored in an FP8 buffer, so the unchanged BF16 kernels
+// produce exactly the same result; returns t itself for other tensors
+const ggml_tensor * ggml_cuda_fp8_as_bf16(ggml_backend_cuda_context & ctx, const ggml_tensor * t,
+        ggml_cuda_pool_alloc<nv_bfloat16> & buf, ggml_tensor & tmp) {
+    if (t == nullptr || !ggml_cuda_tensor_is_fp8(t)) {
+        return t;
+    }
+    buf.alloc(ctx.pool(), ggml_nelements(t));
+    ggml_cuda_fp8_to_bf16(t->data, ggml_nelements(t), buf.get(), ctx.stream());
+    tmp        = *t;
+    tmp.data   = buf.get();
+    tmp.buffer = nullptr;
+    return &tmp;
+}
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    // weights in an FP8 buffer: MMVF and MMF where BF16 weights would use them, otherwise a BF16 copy for the paths below
+    if (ggml_cuda_tensor_is_fp8(src0) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && !ggml_cuda_op_mul_mat_use_fwht(dst)) {
+        const int cc        = ggml_cuda_info().devices[ctx.device].cc;
+        const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+        const bool special  = ggml_cuda_should_use_mm_small_k(src0, src1, dst) || (GGML_CUDA_CC_IS_NVIDIA(cc) &&
+            (ggml_cuda_should_use_gemv16(src0, src1, dst) || ggml_cuda_should_use_mm_small_m(src0, src1, dst, ggml_cuda_info().devices[ctx.device].nsm)));
+        if (!special && !ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc)) {
+            if (ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, src1->ne[1], /*mul_mat_id =*/ false, src1->ne[2]*src1->ne[3])) {
+                ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
+                return false;
+            }
+            if (ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[1], /*mul_mat_id =*/ false)) {
+                ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+                return false;
+            }
+        }
+    }
+    ggml_cuda_pool_alloc<nv_bfloat16> src0_fp8_buf;
+    ggml_tensor src0_fp8_tmp;
+    src0 = ggml_cuda_fp8_as_bf16(ctx, src0, src0_fp8_buf, src0_fp8_tmp);
+
     GGML_TENSOR_BINARY_OP_LOCALS
 
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
@@ -509,7 +546,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // If src0 is a temporary compute buffer it may have some padding that needs to be cleared for mul_mat_vec_q or mul_mat_q.
     // But if src0 is also a view of another tensor then this cannot be done safely because it may overwrite valid tensor data.
     // Therefore, in such cases use cuBLAS.
-    const bool bad_padding_clear = ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
+    const bool bad_padding_clear = src0->buffer && ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE
         && ggml_nbytes(src0) != ggml_backend_buffer_get_alloc_size(src0->buffer, src0) && src0->view_src;
     // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
     if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) ||

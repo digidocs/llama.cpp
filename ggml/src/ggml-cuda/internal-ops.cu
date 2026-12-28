@@ -227,7 +227,7 @@ static __device__ int32_t cache_victim(const cache_state & st, const int il, con
 // one block, the list updates are serial
 static __global__ void cache_assign(
         const int32_t * ids_ptr, int32_t * dst_ptr, int32_t * carry, const cache_state st,
-        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero) {
+        const int il, const int n_ids, const int n_tokens, const uint32_t share_q, const int n_zero, const bool background) {
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     int32_t       * GGML_CUDA_RESTRICT dst = dst_ptr;
 
@@ -330,7 +330,10 @@ static __global__ void cache_assign(
             // each gets one of the n_zero slots after the cached ones that its tokens do not use yet, a miss that gets none is copied
             const int n_used = n_ids/n_tokens;
             uint64_t token_zero[CUDA_CACHE_SHARE_MAX_TOKENS] = { 0 };
-            for (int i = 0; i < n_keep; ) {
+            for (int i = 0; i < n_keep && background; ++i) {
+                s_slot[s_uniq[s_miss[i]]] = st.n_slots; // no pass reads the slots of the misses
+            }
+            for (int i = 0; i < n_keep && !background; ) {
                 const int32_t e = s_uniq[s_miss[i]];
                 uint64_t used = 0;
                 for (int k = 0; k < n_ids; ++k) {
@@ -402,9 +405,9 @@ static __global__ void cache_assign(
         const bool    copied = dst[n_ids + s_pos[s_first[e] - 1]] >= 0;
         dst[i]           = s;
         dst[2*n_ids + i] = copied || host ? -1 : s;
-        dst[3*n_ids + i] = copied ? s : -1;
+        dst[3*n_ids + i] = copied && !background ? s : -1;
         if (carry != nullptr) {
-            dst[4*n_ids + i] = host ? e : -1;
+            dst[4*n_ids + i] = host || (background && copied) ? e : -1;
         }
     }
 
@@ -449,6 +452,8 @@ static __global__ void cache_book(const cache_state st, const int il) {
 // with a share, dst is [n_used*n_tokens, 5]: once all the slots are in use, the share of the misses with the lowest CRF is left to the host.
 // such an expert is not cached: its slot is one of the n_zero slots after the cached ones, which no other expert of its tokens has (a miss
 // that gets none is copied), it is -1 in the two planes after it, and the last plane has the expert, -1 for the others
+// with a background share (one more param), the host gets all the misses, also those that are copied: nothing in this graph reads the copies,
+// so they run next to all the nodes after them, and the expert is a hit from the next assign of its layer in a later graph on
 // the CRF and the list position of the hits, the clock and the counters are left to ggml_internal_cache_book,
 // which must run before the next assign on the same state
 static size_t ggml_cuda_internal_cache_assign_smem(const ggml_tensor * op) {
@@ -490,7 +495,8 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
     ggml_cuda_kernel_launch(cache_assign, launch_params,
         (const int32_t *) ids->data, (int32_t *) dst->data, carry ? (int32_t *) carry->data : nullptr, st, il,
         (int) ggml_nelements(ids), (int) ggml_nrows(ids),
-        (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4]);
+        (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4],
+        carry != nullptr && dst->op_params[GGML_INTERNAL_OP_PARAMS + 5] != 0);
 }
 
 // few blocks: the source is read over the bus, more loads in flight do not make it faster
@@ -601,10 +607,13 @@ static cudaStream_t cache_side_stream(ggml_cuda_internal_async & as, const int i
 
 static void cache_join_fills(ggml_backend_cuda_context & ctx) {
     ggml_cuda_internal_async & as = *ctx.internal_async;
-    for (int i = 0; i < std::min<int>(as.fills.size(), CUDA_CACHE_FILL_STREAMS); ++i) {
-        cache_stream_wait(as, ctx.stream(), as.streams[i]);
+    for (int i = 0; i < CUDA_CACHE_FILL_STREAMS; ++i) {
+        if (std::find(as.fill_streams.begin(), as.fill_streams.end(), i) != as.fill_streams.end()) {
+            cache_stream_wait(as, ctx.stream(), as.streams[i]);
+        }
     }
     as.fills.clear();
+    as.fill_streams.clear();
 }
 
 // the copies run on side streams next to the nodes after them, until a node takes the result of one of them:
@@ -616,17 +625,25 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     const char        * host = ggml_cuda_internal_cache_fill_host(dst);
     GGML_ASSERT(host != nullptr);
 
-    // a copy to the rows of an open copy runs after it
-    for (const ggml_tensor * open : as.fills) {
-        if (cache_overlap(open->src[1], rows)) {
-            cache_join_fills(ctx);
+    // a copy to the rows of an open copy runs after it: on the same stream if nothing in the graph waits for the copies
+    const bool background = dst->op_params[GGML_INTERNAL_OP_PARAMS + 3] != 0;
+    int i_stream = as.fills.size() % CUDA_CACHE_FILL_STREAMS;
+    for (size_t i = 0; i < as.fills.size(); ++i) {
+        if (cache_overlap(as.fills[i]->src[1], rows)) {
+            if (background) {
+                i_stream = as.fill_streams[i];
+            } else {
+                cache_join_fills(ctx);
+                i_stream = 0;
+            }
             break;
         }
     }
 
-    cudaStream_t side = cache_side_stream(as, as.fills.size() % CUDA_CACHE_FILL_STREAMS);
+    cudaStream_t side = cache_side_stream(as, i_stream);
     cache_stream_wait(as, side, ctx.stream());
     as.fills.push_back(dst);
+    as.fill_streams.push_back(i_stream);
 
     // the result is the list, in place
     const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);

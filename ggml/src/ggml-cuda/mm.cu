@@ -552,7 +552,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
 
     // tiny inner dimension (e.g. NemoChonk's 3-stream hyper-connection mixing): BLAS GEMV/GEMM handle K <= 8 badly
-    if (ggml_cuda_should_use_mm_small_k(src0, src1, dst)) {
+    // GGML_CUDA_NO_MM_SMALL=1 keeps BF16 weights on the kernels FP8 buffer weights use, to compare their results bit by bit
+    static const bool no_mm_small = getenv("GGML_CUDA_NO_MM_SMALL") != nullptr;
+    if (!no_mm_small && ggml_cuda_should_use_mm_small_k(src0, src1, dst)) {
         ggml_cuda_mul_mat_small_k(ctx, src0, src1, dst);
         return false;
     }
@@ -561,7 +563,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
     // few src1 columns and skinny weights: the kernels assume 32-lane warps
-    if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && !no_mm_small) {
         if (ggml_cuda_should_use_gemv16(src0, src1, dst)) {
             ggml_cuda_mul_mat_gemv16(ctx, src0, src1, dst);
             return false;

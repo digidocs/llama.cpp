@@ -338,6 +338,63 @@ static __global__ void __launch_bounds__(256) mul_mat_gemv16(
     }
 }
 
+// FP8 weights with one warp per row: a warp takes nr rows, which share the loads of x. The lanes and the order of the sums of a row are those
+// of mul_mat_gemv16
+// nw: warps per block
+template <int nr, int nw, int n_unroll>
+static __global__ void __launch_bounds__(nw*WARP_SIZE) mul_mat_gemv16_fp8(
+        const uint8_t * __restrict__ w, const uint8_t * __restrict__ scales, const float * __restrict__ x, float * __restrict__ dst,
+        const int K8, const int M, const int rows_ch, const int64_t s01) {
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int row0 = (blockIdx.x*nw + warp)*nr;
+
+    ggml_cuda_pdl_sync();
+
+    if (row0 >= M) {
+        ggml_cuda_pdl_lc();
+        return;
+    }
+
+    const float * xr = x + (int64_t) (row0/rows_ch)*K8*8;
+    const uint2   * wr = (const uint2 *) (w + row0*s01);
+    const uint8_t * er = scales + row0*s01/GGML_CUDA_FP8_BLOCK;
+    const int64_t sw = s01/8;
+    const int64_t se = s01/GGML_CUDA_FP8_BLOCK;
+
+    float sum[nr] = {};
+#pragma unroll n_unroll
+    for (int k8 = lane; k8 < K8; k8 += WARP_SIZE) {
+        uint2    a[nr];
+        uint32_t e[nr];
+#pragma unroll
+        for (int r = 0; r < nr; ++r) {
+            a[r] = __ldg(wr + r*sw + k8);
+            e[r] = __ldg(er + r*se + k8/(GGML_CUDA_FP8_BLOCK/8));
+        }
+        float xv[8];
+        gemv16_load_x(xr, k8, xv);
+#pragma unroll
+        for (int r = 0; r < nr; ++r) {
+            const uint32_t q[4] = { a[r].x, a[r].x >> 16, a[r].y, a[r].y >> 16 };
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 f = ggml_cuda_fp8x2_e4m3_scaled(q[i], e[r]);
+                sum[r] = fmaf(f.x, xv[2*i + 0], sum[r]);
+                sum[r] = fmaf(f.y, xv[2*i + 1], sum[r]);
+            }
+        }
+    }
+    ggml_cuda_pdl_lc();
+#pragma unroll
+    for (int r = 0; r < nr; ++r) {
+        const float v = warp_reduce_sum(sum[r]);
+        if (lane == 0) {
+            dst[row0 + r] = v;
+        }
+    }
+}
+
 bool ggml_cuda_should_use_gemv16(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     if (src0->type != GGML_TYPE_BF16) {
         return false;
@@ -379,6 +436,19 @@ static void mul_mat_gemv16_cuda(ggml_backend_cuda_context & ctx, const TW * w, c
     int wpr = 1;
     while (wpr < 8 && (int64_t) (M + 8/wpr - 1)/(8/wpr) < 2*nsm && 2*wpr*WARP_SIZE <= K8) {
         wpr *= 2;
+    }
+    if constexpr (std::is_same_v<TW, ggml_cuda_fp8_t>) {
+        // on an RTX 3090, these read at 97-98% of the speed of a kernel that only reads a matrix of the size (35 MB: 42.5 of 41.7 us)
+        if (wpr == 1 && M >= 4096 && M % 4 == 0 && rows_ch % 4 == 0) {
+            if (M >= 8192) {
+                const ggml_cuda_kernel_launch_params lp = { dim3((M/4 + 1)/2), dim3(2*WARP_SIZE), 0, ctx.stream() };
+                ggml_cuda_kernel_launch(mul_mat_gemv16_fp8<4, 2, 2>, lp, (const uint8_t *) w, scales, x, dst, K8, M, rows_ch, s01);
+            } else {
+                const ggml_cuda_kernel_launch_params lp = { dim3((M/2 + 7)/8), dim3(8*WARP_SIZE), 0, ctx.stream() };
+                ggml_cuda_kernel_launch(mul_mat_gemv16_fp8<2, 8, 4>, lp, (const uint8_t *) w, scales, x, dst, K8, M, rows_ch, s01);
+            }
+            return;
+        }
     }
     const int rpb = 8/wpr;
     const ggml_cuda_kernel_launch_params lp = { dim3((M + rpb - 1)/rpb), dim3(256), 0, ctx.stream() };

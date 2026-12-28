@@ -1,3 +1,4 @@
+#include "fp8-store.cuh"
 #include "mm-small-m.cuh"
 #include "convert.cuh"
 #include "common-reduce.cuh"
@@ -244,10 +245,13 @@ static __device__ __forceinline__ void gemv16_load_x(const TX * x, int64_t k8, f
     }
 }
 
-template <typename TX, typename TD, int wpr>
+// weights: BF16 values, or their FP8 storage (see fp8-store.cuh) with its scales: the values, the lanes and the order of the sums are the same,
+// so the results are bitwise equal
+// rows_ch: rows per channel, each channel has its own K values of x
+template <typename TW, typename TX, typename TD, int wpr>
 static __global__ void __launch_bounds__(256) mul_mat_gemv16(
-        const nv_bfloat16 * __restrict__ w, const TX * __restrict__ x, TD * __restrict__ dst,
-        const int K8, const int M, const int64_t s01) {
+        const TW * __restrict__ w, const uint8_t * __restrict__ scales, const TX * __restrict__ x, TD * __restrict__ dst,
+        const int K8, const int M, const int rows_ch, const int64_t s01) {
     constexpr int rpb = 8/wpr;
     const int warp = threadIdx.x / WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
@@ -258,18 +262,55 @@ static __global__ void __launch_bounds__(256) mul_mat_gemv16(
 
     float sum = 0.0f;
     if (row < M) {
-        const int4 * wr = (const int4 *) (w + row*s01);
-#pragma unroll 4
-        for (int k8 = tid; k8 < K8; k8 += wpr*WARP_SIZE) {
-            const int4 a = __ldg(wr + k8);
-            float xv[8];
-            gemv16_load_x(x, k8, xv);
-            const nv_bfloat162 * p = (const nv_bfloat162 *) &a;
+        const TX * xr = x + (int64_t) (row/rows_ch)*K8*8;
+        if constexpr (std::is_same_v<TW, ggml_cuda_fp8_t>) {
+            const uint2   * wr = (const uint2 *) (w + row*s01);
+            const uint8_t * er = scales + row*s01/GGML_CUDA_FP8_BLOCK;
+            constexpr int step = wpr*WARP_SIZE;
+            auto add = [&](const uint2 a, const uint32_t e, const int k8) {
+                float xv[8];
+                gemv16_load_x(xr, k8, xv);
+                const uint32_t q[4] = { a.x, a.x >> 16, a.y, a.y >> 16 };
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float2 f = __bfloat1622float2(p[i]);
-                sum = fmaf(f.x, xv[2*i + 0], sum);
-                sum = fmaf(f.y, xv[2*i + 1], sum);
+                for (int i = 0; i < 4; ++i) {
+                    const float2 f = ggml_cuda_fp8x2_e4m3_scaled(q[i], e);
+                    sum = fmaf(f.x, xv[2*i + 0], sum);
+                    sum = fmaf(f.y, xv[2*i + 1], sum);
+                }
+            };
+            int k8 = tid;
+            // several loads in flight
+            for (; k8 + 3*step < K8; k8 += 4*step) {
+                uint2    a[4];
+                uint32_t e[4];
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    a[u] = __ldg(wr + k8 + u*step);
+                    e[u] = __ldg(er + (k8 + u*step)/(GGML_CUDA_FP8_BLOCK/8));
+                }
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    add(a[u], e[u], k8 + u*step);
+                }
+            }
+            for (; k8 < K8; k8 += step) {
+                add(__ldg(wr + k8), __ldg(er + k8/(GGML_CUDA_FP8_BLOCK/8)), k8);
+            }
+        } else {
+            const int4 * wr = (const int4 *) (w + row*s01);
+            (void) 0;
+#pragma unroll 4
+            for (int k8 = tid; k8 < K8; k8 += wpr*WARP_SIZE) {
+                const int4 a = __ldg(wr + k8);
+                float xv[8];
+                gemv16_load_x(xr, k8, xv);
+                const nv_bfloat162 * p = (const nv_bfloat162 *) &a;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 f = __bfloat1622float2(p[i]);
+                    sum = fmaf(f.x, xv[2*i + 0], sum);
+                    sum = fmaf(f.y, xv[2*i + 1], sum);
+                }
             }
         }
     }
@@ -304,7 +345,14 @@ bool ggml_cuda_should_use_gemv16(const ggml_tensor * src0, const ggml_tensor * s
     if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || (dst->type != GGML_TYPE_F32 && dst->type != GGML_TYPE_BF16)) {
         return false;
     }
-    if (src1->ne[1] != 1 || src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1) {
+    if (src1->ne[1] != 1 || src0->ne[3] != 1 || src1->ne[3] != 1 || src1->ne[2] != src0->ne[2]) {
+        return false;
+    }
+    if (src0->ne[2] != 1 && (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) || ggml_nrows(src0) > INT32_MAX)) {
+        return false;
+    }
+    if (ggml_cuda_tensor_is_fp8(src0) && (src0->ne[0] % GGML_CUDA_FP8_BLOCK != 0 || !ggml_is_contiguous(src0) ||
+            src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32)) {
         return false;
     }
     const int64_t K = src0->ne[0];
@@ -322,9 +370,9 @@ bool ggml_cuda_should_use_gemv16(const ggml_tensor * src0, const ggml_tensor * s
     return K >= 256;
 }
 
-template <typename TX, typename TD>
-static void mul_mat_gemv16_cuda(ggml_backend_cuda_context & ctx, const nv_bfloat16 * w, const TX * x, TD * dst,
-        int K, int M, int64_t s01) {
+template <typename TW, typename TX, typename TD>
+static void mul_mat_gemv16_cuda(ggml_backend_cuda_context & ctx, const TW * w, const uint8_t * scales, const TX * x, TD * dst,
+        int K, int M, int rows_ch, int64_t s01) {
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
     const int K8  = K/8;
     // fewest warps per row that still gives 2 blocks per SM, never more warps than 16-byte steps in a row
@@ -335,29 +383,35 @@ static void mul_mat_gemv16_cuda(ggml_backend_cuda_context & ctx, const nv_bfloat
     const int rpb = 8/wpr;
     const ggml_cuda_kernel_launch_params lp = { dim3((M + rpb - 1)/rpb), dim3(256), 0, ctx.stream() };
     switch (wpr) {
-        case 1: ggml_cuda_kernel_launch(mul_mat_gemv16<TX, TD, 1>, lp, w, x, dst, K8, M, s01); break;
-        case 2: ggml_cuda_kernel_launch(mul_mat_gemv16<TX, TD, 2>, lp, w, x, dst, K8, M, s01); break;
-        case 4: ggml_cuda_kernel_launch(mul_mat_gemv16<TX, TD, 4>, lp, w, x, dst, K8, M, s01); break;
-        default: ggml_cuda_kernel_launch(mul_mat_gemv16<TX, TD, 8>, lp, w, x, dst, K8, M, s01); break;
+        case 1: ggml_cuda_kernel_launch(mul_mat_gemv16<TW, TX, TD, 1>, lp, w, scales, x, dst, K8, M, rows_ch, s01); break;
+        case 2: ggml_cuda_kernel_launch(mul_mat_gemv16<TW, TX, TD, 2>, lp, w, scales, x, dst, K8, M, rows_ch, s01); break;
+        case 4: ggml_cuda_kernel_launch(mul_mat_gemv16<TW, TX, TD, 4>, lp, w, scales, x, dst, K8, M, rows_ch, s01); break;
+        default: ggml_cuda_kernel_launch(mul_mat_gemv16<TW, TX, TD, 8>, lp, w, scales, x, dst, K8, M, rows_ch, s01); break;
     }
 }
 
 void ggml_cuda_mul_mat_gemv16(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const int K = src0->ne[0];
-    const int M = src0->ne[1];
+    const int M = ggml_nrows(src0);
+    const int rows_ch = src0->ne[1];
     const int64_t s01 = src0->nb[1]/2;
     const nv_bfloat16 * w = (const nv_bfloat16 *) src0->data;
+    if (ggml_cuda_tensor_is_fp8(src0)) {
+        const uint8_t * q = (const uint8_t *) src0->data;
+        mul_mat_gemv16_cuda(ctx, (const ggml_cuda_fp8_t *) q, q + ggml_nelements(src0), (const float *) src1->data, (float *) dst->data, K, M, rows_ch, s01);
+        return;
+    }
     if (src1->type == GGML_TYPE_F32) {
         if (dst->type == GGML_TYPE_F32) {
-            mul_mat_gemv16_cuda<float, float>(ctx, w, (const float *) src1->data, (float *) dst->data, K, M, s01);
+            mul_mat_gemv16_cuda<nv_bfloat16, float, float>(ctx, w, nullptr, (const float *) src1->data, (float *) dst->data, K, M, rows_ch, s01);
         } else {
-            mul_mat_gemv16_cuda<float, nv_bfloat16>(ctx, w, (const float *) src1->data, (nv_bfloat16 *) dst->data, K, M, s01);
+            mul_mat_gemv16_cuda<nv_bfloat16, float, nv_bfloat16>(ctx, w, nullptr, (const float *) src1->data, (nv_bfloat16 *) dst->data, K, M, rows_ch, s01);
         }
     } else {
         if (dst->type == GGML_TYPE_F32) {
-            mul_mat_gemv16_cuda<nv_bfloat16, float>(ctx, w, (const nv_bfloat16 *) src1->data, (float *) dst->data, K, M, s01);
+            mul_mat_gemv16_cuda<nv_bfloat16, nv_bfloat16, float>(ctx, w, nullptr, (const nv_bfloat16 *) src1->data, (float *) dst->data, K, M, rows_ch, s01);
         } else {
-            mul_mat_gemv16_cuda<nv_bfloat16, nv_bfloat16>(ctx, w, (const nv_bfloat16 *) src1->data, (nv_bfloat16 *) dst->data, K, M, s01);
+            mul_mat_gemv16_cuda<nv_bfloat16, nv_bfloat16, nv_bfloat16>(ctx, w, nullptr, (const nv_bfloat16 *) src1->data, (nv_bfloat16 *) dst->data, K, M, rows_ch, s01);
         }
     }
 }

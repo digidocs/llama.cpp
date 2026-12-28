@@ -507,11 +507,18 @@ const ggml_tensor * ggml_cuda_fp8_as_bf16(ggml_backend_cuda_context & ctx, const
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    // weights in an FP8 buffer: always MMVF or MMF where the shapes allow it, a BF16 copy for the paths below costs more
-    // than their faster BF16 kernels (e.g. GEMV16) save
+    // GGML_CUDA_NO_MM_SMALL=1 leaves out the kernels for skinny weights, e.g. to compare their results
+    static const bool no_mm_small = getenv("GGML_CUDA_NO_MM_SMALL") != nullptr;
+
+    // weights in an FP8 buffer: GEMV16, MMVF or MMF where the shapes allow it, a BF16 copy for the paths below costs more
+    // than their faster kernels save
     if (ggml_cuda_tensor_is_fp8(src0) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && !ggml_cuda_op_mul_mat_use_fwht(dst)) {
         const int cc        = ggml_cuda_info().devices[ctx.device].cc;
         const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+        if (GGML_CUDA_CC_IS_NVIDIA(cc) && !no_mm_small && ggml_cuda_should_use_gemv16(src0, src1, dst)) {
+            ggml_cuda_mul_mat_gemv16(ctx, src0, src1, dst);
+            return false;
+        }
         if (ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, src1->ne[1], /*mul_mat_id =*/ false, src1->ne[2]*src1->ne[3])) {
             ggml_cuda_mul_mat_vec_f(ctx, src0, src1, nullptr, dst);
             return false;
@@ -552,8 +559,6 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
 
     // tiny inner dimension (e.g. NemoChonk's 3-stream hyper-connection mixing): BLAS GEMV/GEMM handle K <= 8 badly
-    // GGML_CUDA_NO_MM_SMALL=1 keeps BF16 weights on the kernels FP8 buffer weights use, to compare their results bit by bit
-    static const bool no_mm_small = getenv("GGML_CUDA_NO_MM_SMALL") != nullptr;
     if (!no_mm_small && ggml_cuda_should_use_mm_small_k(src0, src1, dst)) {
         ggml_cuda_mul_mat_small_k(ctx, src0, src1, dst);
         return false;

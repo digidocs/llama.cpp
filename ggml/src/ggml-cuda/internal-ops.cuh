@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <memory>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -33,6 +34,9 @@ struct ggml_cuda_internal_async {
     };
     std::vector<std::unique_ptr<host_request>>      requests; // of all the host calls of the context, the captured graphs keep them
     std::atomic<host_request *>                     pending{nullptr};
+    std::vector<char *>                             signals;  // the host memory of the calls that signal their requests there, at most one
+    std::thread                                     watch;
+    std::atomic<bool>                               watch_stop{false};
     std::vector<std::pair<host_request *, int64_t>> waits;    // of calls: n_served of the request after the call, -1 if the call is captured
 
     ~ggml_cuda_internal_async();

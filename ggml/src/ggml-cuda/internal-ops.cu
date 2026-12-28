@@ -714,6 +714,15 @@ static bool cache_reads_fill(const ggml_cuda_internal_async & as, const ggml_ten
 #define CUDA_HOST_CALL_ARGS 64
 #define CUDA_HOST_CALL_TIMEOUT_MS 100
 
+// between the count and the arguments in the host memory of a call: the device sets request once the arguments are there, the thread that
+// takes it sets it back to 0, calls the function and sets done, which the kernel of ggml_internal_host_add waits for
+#define CUDA_HOST_CALL_SIGNAL 16
+
+struct host_call_signal {
+    int64_t request;
+    int32_t done;
+};
+
 struct host_call_args {
     const char * data[CUDA_HOST_CALL_MAX_ARGS];
     int64_t      size[CUDA_HOST_CALL_MAX_ARGS];
@@ -721,7 +730,8 @@ struct host_call_args {
 };
 
 // one block, the arguments are small
-static __global__ void host_call_store(const host_call_args args, char * host_ptr, int32_t * dst_ptr) {
+// with a request, the host gets it after the arguments: its threads poll for it in the host memory (see host_call_signal)
+static __global__ void host_call_store(const host_call_args args, char * host_ptr, int32_t * dst_ptr, void * request) {
     char    * GGML_CUDA_RESTRICT host = host_ptr;
     int32_t * GGML_CUDA_RESTRICT dst  = dst_ptr;
 
@@ -768,8 +778,16 @@ static __global__ void host_call_store(const host_call_args args, char * host_pt
         *(int32_t *) host = count;
     }
 
-    // the host reads the memory after the kernel
+    // the host reads the memory after the kernel, or after it got the request
     __threadfence_system();
+    __syncthreads();
+    if (request != nullptr && threadIdx.x == 0) {
+        volatile host_call_signal * sig = (volatile host_call_signal *) (host + CUDA_HOST_CALL_SIGNAL);
+        sig->done = 0;
+        __threadfence_system();
+        sig->request = (int64_t) request;
+        __threadfence_system();
+    }
 }
 
 static void host_call_run(ggml_cuda_internal_async::host_request * req) {
@@ -783,6 +801,49 @@ static void host_call_serve(ggml_cuda_internal_async & as) {
     if (req != nullptr) {
         host_call_run(req);
     }
+#if defined(__GNUC__)
+    for (char * host : as.signals) {
+        host_call_signal * sig = (host_call_signal *) (host + CUDA_HOST_CALL_SIGNAL);
+        if (__atomic_load_n(&sig->request, __ATOMIC_ACQUIRE) == 0) {
+            continue;
+        }
+        const int64_t r = __atomic_exchange_n(&sig->request, (int64_t) 0, __ATOMIC_ACQ_REL);
+        if (r != 0) {
+            host_call_run((ggml_cuda_internal_async::host_request *) (intptr_t) r);
+            __atomic_store_n(&sig->done, 1, __ATOMIC_RELEASE);
+        }
+    }
+#endif
+}
+
+// the signals need a thread that polls: normally the one that queues the graph or waits for the backend. If that one waits for the device in
+// some other way, this thread takes the requests that are older than the timeout, so that the kernel that waits for them ends
+static void host_call_watch(ggml_cuda_internal_async * as) {
+    int64_t last = -1;
+    while (!as->watch_stop.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(CUDA_HOST_CALL_TIMEOUT_MS));
+#if defined(__GNUC__)
+        host_call_signal * sig = (host_call_signal *) (as->signals.front() + CUDA_HOST_CALL_SIGNAL);
+        const int64_t r = __atomic_load_n(&sig->request, __ATOMIC_ACQUIRE);
+        const int64_t n = r != 0 ? ((ggml_cuda_internal_async::host_request *) (intptr_t) r)->n_served.load() : -1;
+        if (r != 0 && n == last) {
+            host_call_serve(*as);
+        }
+        last = n;
+#endif
+    }
+}
+
+static bool host_call_signal_enabled() {
+#if defined(__GNUC__) && defined(__x86_64__)
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_HOST_SIGNAL");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
 }
 
 // one step of a wait without a system call
@@ -873,6 +934,13 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
         req->user = user;
     }
 
+    // one host memory per context: the thread that watches it reads the list
+    const bool use_signal = host_call_signal_enabled() && ggml_cuda_internal_address(dst, 3) != nullptr && (as.signals.empty() || as.signals.front() == host);
+    if (use_signal && as.signals.empty()) {
+        as.signals.push_back(host);
+        as.watch = std::thread(host_call_watch, &as);
+    }
+
     cudaStream_t side = cache_side_stream(as, CUDA_CACHE_FILL_STREAMS + 1);
     cache_stream_wait(as, side, ctx.stream());
 
@@ -890,7 +958,7 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
     as.waits.emplace_back(req, n_served);
 
     // a plain launch: the kernel must not start before the function of the call before it has returned
-    host_call_store<<<1, CUDA_CACHE_BLOCK_SIZE, 0, side>>>(args, host, (int32_t *) dst->data);
+    host_call_store<<<1, CUDA_CACHE_BLOCK_SIZE, 0, side>>>(args, host, (int32_t *) dst->data, use_signal ? req : nullptr);
     CUDA_CHECK(cudaGetLastError());
 
     // a node that writes to the arguments waits for the copy, not for the function
@@ -898,6 +966,10 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
         CUDA_CHECK(cudaEventCreateWithFlags(&as.event_call, cudaEventDisableTiming));
     }
     CUDA_CHECK(cudaEventRecord(as.event_call, side));
+
+    if (use_signal) {
+        return;
+    }
 
 #if CUDART_VERSION >= 13040
     // cudaLaunchHostFunc_v2 needs a CUDA 13.1 driver (cuLaunchHostFunc_v13010), and the driver can be older than the toolkit
@@ -912,7 +984,8 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
 
 // grid: [rows, chunks of a row]
 template <bool vec4>
-static __global__ void host_add(const int32_t * ticket, const int32_t * rows, const float * host_ptr, float * dst_ptr, const int64_t ne0) {
+// with a signal, the kernel waits for the end of the function
+static __global__ void host_add(const volatile host_call_signal * sig, const int32_t * ticket, const int32_t * rows, const float * host_ptr, float * dst_ptr, const int64_t ne0) {
     const float * GGML_CUDA_RESTRICT host = host_ptr;
     float       * GGML_CUDA_RESTRICT dst  = dst_ptr;
 
@@ -924,6 +997,14 @@ static __global__ void host_add(const int32_t * ticket, const int32_t * rows, co
 
     if (ticket[0] == 0 || (rows != nullptr && rows[k] < 0)) {
         return;
+    }
+    if (sig != nullptr) {
+        if (threadIdx.x == 0) {
+            while (sig->done == 0) {
+            }
+            __threadfence_system();
+        }
+        __syncthreads();
     }
 
     // 4 elements per load: the reads of the host memory are bound by their latency
@@ -969,14 +1050,20 @@ static void ggml_cuda_internal_host_add(ggml_backend_cuda_context & ctx, ggml_te
     const bool    vec4 = dst->ne[0] % 4 == 0 && (((uintptr_t) dst->data | (uintptr_t) host) & 15) == 0;
     const int64_t n    = vec4 ? dst->ne[0]/4 : dst->ne[0];
 
+    // the host memory of the call, if its function is called on a signal
+    const char * call = (const char *) ggml_cuda_internal_address(dst, 1);
+    const auto & signals = ctx.internal_async->signals;
+    const host_call_signal * sig = call != nullptr && std::find(signals.begin(), signals.end(), call) != signals.end() ?
+        (const host_call_signal *) (call + CUDA_HOST_CALL_SIGNAL) : nullptr;
+
     const dim3 grid(ggml_nrows(dst), (n + CUDA_CACHE_BLOCK_SIZE - 1)/CUDA_CACHE_BLOCK_SIZE);
     const ggml_cuda_kernel_launch_params launch_params(grid, dim3(CUDA_CACHE_BLOCK_SIZE), 0, ctx.stream());
     if (vec4) {
         ggml_cuda_kernel_launch(host_add<true>, launch_params,
-            (const int32_t *) ticket->data, rows ? (const int32_t *) rows->data : nullptr, host, (float *) dst->data, (int64_t) dst->ne[0]);
+            sig, (const int32_t *) ticket->data, rows ? (const int32_t *) rows->data : nullptr, host, (float *) dst->data, (int64_t) dst->ne[0]);
     } else {
         ggml_cuda_kernel_launch(host_add<false>, launch_params,
-            (const int32_t *) ticket->data, rows ? (const int32_t *) rows->data : nullptr, host, (float *) dst->data, (int64_t) dst->ne[0]);
+            sig, (const int32_t *) ticket->data, rows ? (const int32_t *) rows->data : nullptr, host, (float *) dst->data, (int64_t) dst->ne[0]);
     }
 }
 
@@ -994,6 +1081,10 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 ggml_cuda_internal_async::~ggml_cuda_internal_async() {
+    if (watch.joinable()) {
+        watch_stop.store(true);
+        watch.join();
+    }
     if (event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(event));
     }
@@ -1083,7 +1174,11 @@ void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx) {
         return;
     }
     while (cudaStreamQuery(ctx.stream()) == cudaErrorNotReady) {
-        host_call_serve(as);
+        // a query takes much longer than a look at the signal
+        for (int i = 0; i < (as.signals.empty() ? 1 : 64); ++i) {
+            host_call_serve(as);
+            host_call_relax();
+        }
     }
     (void) cudaGetLastError(); // not ready is no error
 #else

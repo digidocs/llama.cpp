@@ -1753,7 +1753,8 @@ struct llama_moe_cache::impl {
     ggml_tensor * build_host_call(ggml_context * ctx, ggml_tensor * host_ids, ggml_tensor * selected, ggml_tensor * input, const host_part::part * p) const {
         ggml_tensor * args[] = { host_ids, selected, input };
         ggml_tensor * res = ggml_custom_4d(ctx, GGML_TYPE_I32, 1, 1, 1, 1, args, 3, nullptr, 1, const_cast<char *>("ggml_internal_host_call"));
-        const int64_t addr[3] = { (intptr_t) hp.base, hp.base != nullptr ? (intptr_t) &serve_fn : 0, (intptr_t) p };
+        // the last one: the result is only read by build_host_add, which can wait for a signal in the host memory
+        const int64_t addr[4] = { (intptr_t) hp.base, hp.base != nullptr ? (intptr_t) &serve_fn : 0, (intptr_t) p, 1 };
         memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], addr, sizeof(addr));
         return res;
     }
@@ -1763,8 +1764,8 @@ struct llama_moe_cache::impl {
     ggml_tensor * build_host_add(ggml_context * ctx, ggml_tensor * experts, ggml_tensor * ticket, ggml_tensor * host_ids, ggml_tensor * selected, ggml_tensor * input) const {
         ggml_tensor * args[] = { ticket, host_ids, selected, input };
         ggml_tensor * res = ggml_custom_inplace(ctx, experts, args, 4, nullptr, 1, const_cast<char *>("ggml_internal_host_add"));
-        const int64_t addr = hp.base != nullptr ? (intptr_t) (hp.base + hp.off_result) : 0;
-        memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], &addr, sizeof(addr));
+        const int64_t addr[2] = { hp.base != nullptr ? (intptr_t) (hp.base + hp.off_result) : 0, (intptr_t) hp.base };
+        memcpy(&res->op_params[GGML_INTERNAL_OP_PARAMS], addr, sizeof(addr));
         return res;
     }
 

@@ -1395,12 +1395,31 @@ struct llama_moe_cache::impl {
         const char * env_in_graph = getenv("LLAMA_MOE_CACHE_IN_GRAPH");
         bool in_graph = trace == nullptr && model.hdmd.rot.empty() && (env_in_graph == nullptr || atoi(env_in_graph) != 0);
 
+        // a group that would not hold the experts of one token gets the least that does, from the largest group of its device: layers that
+        // are not cached at all need splits of the graph, which cost each token more than the slots are worth to the other layers
+        std::vector<size_t> budgets(groups.size());
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            budgets[ig] = (size_t) ((double) size*devices[groups[ig].id].split/split_sum*groups[ig].host_bytes/devices[groups[ig].id].host_bytes);
+        }
+        for (size_t ig = 0; ig < groups.size(); ++ig) {
+            size_t largest = ig;
+            for (size_t i = 0; i < groups.size(); ++i) {
+                if (groups[i].id == groups[ig].id && budgets[i] > budgets[largest]) {
+                    largest = i;
+                }
+            }
+            const size_t need = alloc_size(groups[ig], n_expert_used);
+            if (budgets[ig] < need && budgets[largest] >= 8*need) {
+                budgets[largest] -= need - budgets[ig];
+                budgets[ig]       = need;
+            }
+        }
+
         std::vector<size_t> n_tensors(devices.size(), 0);
         size_t n_tensors_host = 0;
         for (group & g : groups) {
-            const device & d = devices[g.id];
             const int32_t n_expert  = g.ref[0]->ne[2];
-            const size_t  budget    = (size_t) ((double) size*d.split/split_sum*g.host_bytes/d.host_bytes);
+            const size_t  budget    = budgets[&g - groups.data()];
             const int32_t max_slots = g.layers.size()*n_expert;
             while (g.n_slots < max_slots && alloc_size(g, g.n_slots + 1) <= budget) {
                 g.n_slots++;

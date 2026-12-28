@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "llama-hparams.h"
 #include "models.h"
 
@@ -786,11 +787,42 @@ ggml_tensor * llama_model_deepseek4::graph::build_csa_lid_attention(
             csa_k->nb[1], csa_k->nb[2], csa_k->nb[3], 0);
     cb(csa_k, "csa_comp_k", il);
 
+    ggml_tensor * raw_mask = inp_attn->self_attn_mask.raw;
+    ggml_tensor * csa_mask = nullptr;
+
+    // a single token reads the top-k cells only: gather them, the copy of all the cells below grows with the context
+    // (several tokens select different cells, they need the mask)
+    // LLAMA_DSV4_CSA_GATHER=0 disables this
+    static const bool csa_gather = [] {
+        const char * env = getenv("LLAMA_DSV4_CSA_GATHER");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (csa_gather && ggml_nelements(top_k) == top_k->ne[0] && ggml_nelements(inp_csa.kq_mask) == n_csa && n_csa > top_k->ne[0]) {
+        const int64_t n_top_k = top_k->ne[0];
+        ggml_tensor * ids = ggml_reshape_1d(ctx0, top_k, n_top_k);
+
+        // get_rows writes F32
+        ggml_tensor * rows = ggml_view_2d(ctx0, csa_k, csa_k->ne[0]*csa_k->ne[1], n_csa, csa_k->nb[2], 0);
+        rows = ggml_get_rows(ctx0, rows, ids);
+        if (rows->type != raw_k->type) {
+            rows = ggml_cast(ctx0, rows, raw_k->type);
+        }
+        csa_k = ggml_reshape_3d(ctx0, rows, csa_k->ne[0], csa_k->ne[1], n_top_k);
+        cb(csa_k, "csa_top_k_k", il);
+
+        // the top-k has masked cells if fewer than k cells are visible
+        csa_mask = ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, inp_csa.kq_mask, 1, n_csa), ids);
+        if (csa_mask->type != raw_mask->type) {
+            csa_mask = ggml_cast(ctx0, csa_mask, raw_mask->type);
+        }
+        csa_mask = ggml_reshape_2d(ctx0, csa_mask, n_top_k, 1);
+        cb(csa_mask, "csa_top_k_mask", il);
+    } else {
+        csa_mask = build_top_k_mask(inp_csa.kq_mask, top_k, "csa_top_k_mask", il);
+    }
+
     ggml_tensor * k_all = ggml_concat(ctx0, raw_k, csa_k, 2);
     cb(k_all, "csa_k_all", il);
-
-    ggml_tensor * raw_mask = inp_attn->self_attn_mask.raw;
-    ggml_tensor * csa_mask = build_top_k_mask(inp_csa.kq_mask, top_k, "csa_top_k_mask", il);
 
     ggml_tensor * kq_mask = ggml_concat(ctx0, raw_mask, csa_mask, 0);
     cb(kq_mask, "csa_lid_kq_mask", il);

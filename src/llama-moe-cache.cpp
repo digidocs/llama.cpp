@@ -3207,6 +3207,9 @@ ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const 
         }
     }
 
+    // work that does not depend on the experts (e.g. a shared expert), while the host computes and the misses are copied
+    g.build_moe_pre_experts();
+
     ggml_tensor * experts = build(cur, selected_experts, lookup.slots, true, user_data);
     if (lookup.slots_miss != nullptr) {
         // the cached experts first, so that they are computed while the missing ones are copied, each pass gives zero for the other experts

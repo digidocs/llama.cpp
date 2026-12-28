@@ -2707,6 +2707,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
 
+    // with a CPU part within the graph, build_experts adds them after the call of the host
+    if (cache.host_ids == nullptr) {
+        build_moe_pre_experts();
+    }
+
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
     if (weight_before_ffn) {
@@ -2943,6 +2948,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     cb(moe_out, "ffn_moe_out", il);
 
     return moe_out;
+}
+
+void llm_graph_context::build_moe_pre_experts() const {
+    if (moe_pre_experts != nullptr) {
+        ggml_build_forward_expand(gf, moe_pre_experts);
+        moe_pre_experts = nullptr;
+    }
 }
 
 // input embeddings with optional lora

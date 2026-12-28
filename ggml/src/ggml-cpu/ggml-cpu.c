@@ -1595,6 +1595,12 @@ UseGgmlGemm2:;
 
 // ggml_compute_forward_mul_mat_id
 
+// batches (tokens) from which mxfp4 experts with 2+ tokens use ggml_vec_dot_mxfp4_q8_0_rows; smaller batches
+// (decode, speculative verify) are memory bound and the plain vec_dot is slightly faster there
+#ifndef GGML_MXFP4_ROWS_MIN_BATCH
+#define GGML_MXFP4_ROWS_MIN_BATCH 16
+#endif
+
 static int ggml_cpu_prof_enabled;
 static int64_t ggml_cpu_prof_mmid[6]; // quantize src1, route + barrier, expert loop, calls, chunk time, rows
 static int64_t ggml_cpu_prof_thr[GGML_MAX_N_THREADS][3]; // per thread: unused, chunk time, op time
@@ -1630,6 +1636,26 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
     enum ggml_type const vec_dot_type = type_traits_cpu[type].vec_dot_type;
     // stores the result: F32 is copied, BF16 is rounded
     ggml_from_float_t const from_float_dst = type_traits_cpu[dst->type].from_float;
+
+    // mxfp4 with several tokens per expert: unpack each weight block once for up to 8 tokens, writes F32
+    if (type == GGML_TYPE_MXFP4 && dst->type == GGML_TYPE_F32 && ids->ne[1] >= GGML_MXFP4_ROWS_MIN_BATCH && ir1_end - ir1_start >= 2) {
+        const void * vy[64];
+        float      * vs[64];
+        for (int64_t b1 = ir1_start; b1 < ir1_end; b1 += 64) {
+            const int ny = (int) MIN(64, ir1_end - b1);
+            for (int t = 0; t < ny; ++t) {
+                const struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, b1 + t);
+                const int64_t i11 = row_mapping.i1 % ne11;
+                const int64_t i12 = row_mapping.i2;
+                vy[t] = (const char *) wdata + (src1_cont || src1->type != vec_dot_type
+                        ? (i11 + i12*ne11)*row_size
+                        : (i11*nb11 + i12*nb12));
+                vs[t] = (float *) ((char *) dst->data + (row_mapping.i1*nb1 + i12*nb2)) + ir0_start;
+            }
+            ggml_vec_dot_mxfp4_q8_0_rows(ne00, src0_cur + ir0_start*nb01, nb01, (int) (ir0_end - ir0_start), vy, vs, ny);
+        }
+        return;
+    }
 
     const int64_t blck_0 = 16;
     const int64_t blck_1 = 16;
@@ -1766,11 +1792,11 @@ static int64_t ggml_mmid_queue_rows(void) {
 }
 
 // same chunk count as the per-expert path in ggml_compute_forward_mul_mat_id
-static bool ggml_mmid_queued(int64_t nr0, int64_t nr1, int nth, int64_t queue_rows) {
+static bool ggml_mmid_queued(enum ggml_type type, int64_t nr0, int64_t nr1, int nth, int64_t queue_rows) {
     if (queue_rows <= 0 || nr1 == 0 || ggml_is_numa()) {
         return false;
     }
-    const int64_t chunk_size = (nr0 == 1 || nr1 == 1) ? 64 : 16;
+    const int64_t chunk_size = (nr0 == 1 || nr1 == 1 || type == GGML_TYPE_MXFP4) ? 64 : 16;
     const int64_t nchunk0 = (nr0 + chunk_size - 1) / chunk_size;
     const int64_t nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
     return nchunk0 * nchunk1 < nth * 4;
@@ -1948,7 +1974,7 @@ static void ggml_compute_forward_mul_mat_id(
         }
 
         // too few chunks to balance this expert on its own: its rows go to the shared queue below
-        if (ggml_mmid_queued(ne01, cne1, nth, queue_rows)) {
+        if (ggml_mmid_queued(type, ne01, cne1, nth, queue_rows)) {
             continue;
         }
 
@@ -1965,7 +1991,8 @@ static void ggml_compute_forward_mul_mat_id(
         const int64_t nr1 = cne1;
 
         int chunk_size = 16;
-        if (nr0 == 1 || nr1 == 1) {
+        if (nr0 == 1 || nr1 == 1 || type == GGML_TYPE_MXFP4) {
+            // mxfp4: bigger row chunks so the per-token repack in ggml_vec_dot_mxfp4_q8_0_rows is amortized
             chunk_size = 64;
         }
 
@@ -2034,7 +2061,7 @@ static void ggml_compute_forward_mul_mat_id(
 
         if (ns > 0) {
             for (int a = 0; a < n_as; ++a) {
-                if (!ggml_mmid_queued(nr0, matrix_row_counts[a], nth, queue_rows)) {
+                if (!ggml_mmid_queued(type, nr0, matrix_row_counts[a], nth, queue_rows)) {
                     continue;
                 }
                 const int64_t t_c0 = prof_all ? ggml_time_us() : 0;
@@ -2064,7 +2091,7 @@ static void ggml_compute_forward_mul_mat_id(
                 if (cur_a >= 0) {
                     base += nchunk_e;
                 }
-                for (++cur_a; cur_a < n_as && !ggml_mmid_queued(nr0, matrix_row_counts[cur_a], nth, queue_rows); ++cur_a) {
+                for (++cur_a; cur_a < n_as && !ggml_mmid_queued(type, nr0, matrix_row_counts[cur_a], nth, queue_rows); ++cur_a) {
                 }
             }
             if (cur_a >= n_as) {

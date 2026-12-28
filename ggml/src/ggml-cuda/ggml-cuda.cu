@@ -4522,6 +4522,8 @@ static void ggml_backend_cuda_device_event_free(ggml_backend_dev_t dev, ggml_bac
 
 static void ggml_backend_cuda_device_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     GGML_UNUSED(dev);
+    // the event may follow host calls, whose functions this thread has to run while it waits
+    ggml_cuda_internal_async_serve_event((cudaEvent_t) event->context);
     CUDA_CHECK(cudaEventSynchronize((cudaEvent_t)event->context));
 }
 

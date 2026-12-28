@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <mutex>
 #include <thread>
 #include <unordered_set>
 
@@ -714,14 +715,14 @@ static bool cache_reads_fill(const ggml_cuda_internal_async & as, const ggml_ten
 #define CUDA_HOST_CALL_ARGS 64
 #define CUDA_HOST_CALL_TIMEOUT_MS 100
 
-// between the count and the arguments in the host memory of a call: the device sets request once the arguments are there, the thread that
+// in pinned host memory that the context owns, so that it outlives the host memory of the calls: the device sets request once the arguments are there, the thread that
 // takes it sets it back to 0, calls the function and sets done, which the kernel of ggml_internal_host_add waits for
-#define CUDA_HOST_CALL_SIGNAL 16
-
-struct host_call_signal {
+struct ggml_cuda_host_call_signal {
     int64_t request;
     int32_t done;
 };
+
+using host_call_signal = ggml_cuda_host_call_signal;
 
 struct host_call_args {
     const char * data[CUDA_HOST_CALL_MAX_ARGS];
@@ -731,7 +732,7 @@ struct host_call_args {
 
 // one block, the arguments are small
 // with a request, the host gets it after the arguments: its threads poll for it in the host memory (see host_call_signal)
-static __global__ void host_call_store(const host_call_args args, char * host_ptr, int32_t * dst_ptr, void * request) {
+static __global__ void host_call_store(const host_call_args args, char * host_ptr, int32_t * dst_ptr, volatile host_call_signal * sig, void * request) {
     char    * GGML_CUDA_RESTRICT host = host_ptr;
     int32_t * GGML_CUDA_RESTRICT dst  = dst_ptr;
 
@@ -782,13 +783,16 @@ static __global__ void host_call_store(const host_call_args args, char * host_pt
     __threadfence_system();
     __syncthreads();
     if (request != nullptr && threadIdx.x == 0) {
-        volatile host_call_signal * sig = (volatile host_call_signal *) (host + CUDA_HOST_CALL_SIGNAL);
         sig->done = 0;
         __threadfence_system();
         sig->request = (int64_t) request;
         __threadfence_system();
     }
 }
+
+// the contexts with host calls, for ggml_cuda_internal_async_serve_event
+static std::mutex host_call_contexts_mutex;
+static std::vector<ggml_cuda_internal_async *> host_call_contexts;
 
 static void host_call_run(ggml_cuda_internal_async::host_request * req) {
     req->fn(req->user);
@@ -802,11 +806,8 @@ static void host_call_serve(ggml_cuda_internal_async & as) {
         host_call_run(req);
     }
 #if defined(__GNUC__)
-    for (char * host : as.signals) {
-        host_call_signal * sig = (host_call_signal *) (host + CUDA_HOST_CALL_SIGNAL);
-        if (__atomic_load_n(&sig->request, __ATOMIC_ACQUIRE) == 0) {
-            continue;
-        }
+    host_call_signal * sig = as.signal;
+    if (sig != nullptr && __atomic_load_n(&sig->request, __ATOMIC_ACQUIRE) != 0) {
         const int64_t r = __atomic_exchange_n(&sig->request, (int64_t) 0, __ATOMIC_ACQ_REL);
         if (r != 0) {
             host_call_run((ggml_cuda_internal_async::host_request *) (intptr_t) r);
@@ -823,10 +824,14 @@ static void host_call_watch(ggml_cuda_internal_async * as) {
     while (!as->watch_stop.load()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(CUDA_HOST_CALL_TIMEOUT_MS));
 #if defined(__GNUC__)
-        host_call_signal * sig = (host_call_signal *) (as->signals.front() + CUDA_HOST_CALL_SIGNAL);
+        host_call_signal * sig = as->signal;
         const int64_t r = __atomic_load_n(&sig->request, __ATOMIC_ACQUIRE);
         const int64_t n = r != 0 ? ((ggml_cuda_internal_async::host_request *) (intptr_t) r)->n_served.load() : -1;
         if (r != 0 && n == last) {
+            static std::atomic<int> n_warn{0};
+            if (n_warn.fetch_add(1) == 0) {
+                GGML_LOG_WARN("%s: no thread took a host call within %d ms, the MoE cache will be slow\n", __func__, CUDA_HOST_CALL_TIMEOUT_MS);
+            }
             host_call_serve(*as);
         }
         last = n;
@@ -934,10 +939,20 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
         req->user = user;
     }
 
+    as.owner = std::this_thread::get_id();
+    {
+        std::lock_guard<std::mutex> lock(host_call_contexts_mutex);
+        if (std::find(host_call_contexts.begin(), host_call_contexts.end(), &as) == host_call_contexts.end()) {
+            host_call_contexts.push_back(&as);
+        }
+    }
+
     // one host memory per context: the thread that watches it reads the list
-    const bool use_signal = host_call_signal_enabled() && ggml_cuda_internal_address(dst, 3) != nullptr && (as.signals.empty() || as.signals.front() == host);
-    if (use_signal && as.signals.empty()) {
-        as.signals.push_back(host);
+    const bool use_signal = host_call_signal_enabled() && ggml_cuda_internal_address(dst, 3) != nullptr && (as.signal == nullptr || as.signal_host == host);
+    if (use_signal && as.signal == nullptr) {
+        CUDA_CHECK(cudaHostAlloc(&as.signal, sizeof(host_call_signal), cudaHostAllocMapped));
+        memset(as.signal, 0, sizeof(host_call_signal));
+        as.signal_host = host;
         as.watch = std::thread(host_call_watch, &as);
     }
 
@@ -958,7 +973,7 @@ static void ggml_cuda_internal_host_call(ggml_backend_cuda_context & ctx, ggml_t
     as.waits.emplace_back(req, n_served);
 
     // a plain launch: the kernel must not start before the function of the call before it has returned
-    host_call_store<<<1, CUDA_CACHE_BLOCK_SIZE, 0, side>>>(args, host, (int32_t *) dst->data, use_signal ? req : nullptr);
+    host_call_store<<<1, CUDA_CACHE_BLOCK_SIZE, 0, side>>>(args, host, (int32_t *) dst->data, as.signal, use_signal ? req : nullptr);
     CUDA_CHECK(cudaGetLastError());
 
     // a node that writes to the arguments waits for the copy, not for the function
@@ -1052,9 +1067,7 @@ static void ggml_cuda_internal_host_add(ggml_backend_cuda_context & ctx, ggml_te
 
     // the host memory of the call, if its function is called on a signal
     const char * call = (const char *) ggml_cuda_internal_address(dst, 1);
-    const auto & signals = ctx.internal_async->signals;
-    const host_call_signal * sig = call != nullptr && std::find(signals.begin(), signals.end(), call) != signals.end() ?
-        (const host_call_signal *) (call + CUDA_HOST_CALL_SIGNAL) : nullptr;
+    const host_call_signal * sig = call != nullptr && call == ctx.internal_async->signal_host ? ctx.internal_async->signal : nullptr;
 
     const dim3 grid(ggml_nrows(dst), (n + CUDA_CACHE_BLOCK_SIZE - 1)/CUDA_CACHE_BLOCK_SIZE);
     const ggml_cuda_kernel_launch_params launch_params(grid, dim3(CUDA_CACHE_BLOCK_SIZE), 0, ctx.stream());
@@ -1081,9 +1094,18 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 ggml_cuda_internal_async::~ggml_cuda_internal_async() {
+#ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+    {
+        std::lock_guard<std::mutex> lock(host_call_contexts_mutex);
+        host_call_contexts.erase(std::remove(host_call_contexts.begin(), host_call_contexts.end(), this), host_call_contexts.end());
+    }
+#endif
     if (watch.joinable()) {
         watch_stop.store(true);
         watch.join();
+    }
+    if (signal != nullptr) {
+        CUDA_CHECK(cudaFreeHost(signal));
     }
     if (event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(event));
@@ -1175,7 +1197,7 @@ void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx) {
     }
     while (cudaStreamQuery(ctx.stream()) == cudaErrorNotReady) {
         // a query takes much longer than a look at the signal
-        for (int i = 0; i < (as.signals.empty() ? 1 : 64); ++i) {
+        for (int i = 0; i < (as.signal == nullptr ? 1 : 64); ++i) {
             host_call_serve(as);
             host_call_relax();
         }
@@ -1183,6 +1205,34 @@ void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx) {
     (void) cudaGetLastError(); // not ready is no error
 #else
     GGML_UNUSED(ctx);
+#endif
+}
+
+void ggml_cuda_internal_async_serve_event(cudaEvent_t event) {
+#ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+    std::vector<ggml_cuda_internal_async *> mine;
+    {
+        std::lock_guard<std::mutex> lock(host_call_contexts_mutex);
+        for (ggml_cuda_internal_async * as : host_call_contexts) {
+            if (as->owner == std::this_thread::get_id()) {
+                mine.push_back(as);
+            }
+        }
+    }
+    if (mine.empty()) {
+        return;
+    }
+    while (cudaEventQuery(event) == cudaErrorNotReady) {
+        for (int i = 0; i < 64; ++i) {
+            for (ggml_cuda_internal_async * as : mine) {
+                host_call_serve(*as);
+            }
+            host_call_relax();
+        }
+    }
+    (void) cudaGetLastError(); // not ready is no error
+#else
+    GGML_UNUSED(event);
 #endif
 }
 

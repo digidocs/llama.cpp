@@ -13,6 +13,8 @@ bool ggml_cuda_internal_op_supported(const ggml_tensor * op);
 // false if the node is not an internal op of this backend
 bool ggml_cuda_op_internal(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+struct ggml_cuda_host_call_signal;
+
 // internal ops that run on side streams next to the nodes after them, per backend context
 struct ggml_cuda_internal_async {
     cudaStream_t streams[5] = {};
@@ -34,10 +36,13 @@ struct ggml_cuda_internal_async {
     };
     std::vector<std::unique_ptr<host_request>>      requests; // of all the host calls of the context, the captured graphs keep them
     std::atomic<host_request *>                     pending{nullptr};
-    std::vector<char *>                             signals;  // the host memory of the calls that signal their requests there, at most one
+    ggml_cuda_host_call_signal *                    signal      = nullptr; // for the calls with the host memory signal_host
+    const char *                                    signal_host = nullptr;
     std::thread                                     watch;
     std::atomic<bool>                               watch_stop{false};
     std::vector<std::pair<host_request *, int64_t>> waits;    // of calls: n_served of the request after the call, -1 if the call is captured
+
+    std::thread::id owner; // the thread that queued the last host call
 
     ~ggml_cuda_internal_async();
 };
@@ -53,6 +58,9 @@ bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const
 
 // before the backend waits for its stream: call the functions of the host calls of the stream, until it is idle
 void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx);
+
+// the same before a thread waits for an event, for the contexts that this thread computes with
+void ggml_cuda_internal_async_serve_event(cudaEvent_t event);
 
 // reorder independent compute subgraphs (e.g. MoE shared experts) into open async windows so they overlap side-stream work
 void ggml_cuda_internal_async_reorder(ggml_cgraph * cgraph);
